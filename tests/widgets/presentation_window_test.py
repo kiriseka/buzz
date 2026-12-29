@@ -17,7 +17,7 @@ class TestPresentationWindow:
         window = PresentationWindow()
         qtbot.add_widget(window)
 
-        assert _("Live Transcript Presentation") in window.windowTitle()
+        assert _("Live Subtitles") in window.windowTitle()
         window.close()
 
     def test_should_have_window_flag(self, qtbot: QtBot):
@@ -48,12 +48,15 @@ class TestPresentationWindow:
         window.close()
 
     def test_should_have_default_size(self, qtbot: QtBot):
-        """Test that the window has default size"""
+        """Test that the window has a wide, subtitle-friendly default size"""
+        settings = Settings()
+        settings.settings.remove(Settings.Key.PRESENTATION_WINDOW_GEOMETRY.value)
+
         window = PresentationWindow()
         qtbot.add_widget(window)
 
-        assert window.width() == 800
-        assert window.height() == 600
+        assert window.width() == 1000
+        assert window.height() == 300
         window.close()
 
 
@@ -206,7 +209,9 @@ class TestPresentationWindowApplyStyling:
         window.apply_styling("#123456", "#654321", 48)
 
         assert "#123456" in window.window_style
-        assert "#654321" in window.window_style
+        # The background is painted by the text box, apart from the text,
+        # so that its opacity can be changed without fading the text
+        assert "#654321" in window.transcript_display.styleSheet()
         assert "48pt" in window.window_style
         window.close()
 
@@ -321,4 +326,296 @@ class TestPresentationWindowGetCssFilePath:
         parent_dir = os.path.dirname(css_path)
 
         assert os.path.isdir(parent_dir)
+        window.close()
+
+
+class TestPresentationWindowSubtitleOptions:
+    @pytest.fixture(autouse=True)
+    def reset_window_settings(self):
+        settings = Settings()
+        keys = (
+            Settings.Key.PRESENTATION_WINDOW_ALWAYS_ON_TOP,
+            Settings.Key.PRESENTATION_WINDOW_MAX_LINES,
+            Settings.Key.PRESENTATION_WINDOW_BACKGROUND_OPACITY,
+            Settings.Key.PRESENTATION_WINDOW_TEXT_OPACITY,
+            Settings.Key.PRESENTATION_WINDOW_FRAMELESS,
+            Settings.Key.PRESENTATION_WINDOW_GEOMETRY,
+        )
+        for key in keys:
+            settings.settings.remove(key.value)
+        yield
+        for key in keys:
+            settings.settings.remove(key.value)
+
+    def test_has_no_parent_by_default(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        assert window.parent() is None
+        window.close()
+
+    def test_pinned_on_top_by_default(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        assert window.is_always_on_top()
+        assert window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        assert window.pin_button.isChecked()
+        window.close()
+
+    def test_set_always_on_top_toggles_flag_and_persists(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+        window.show()
+
+        window.set_always_on_top(False)
+
+        assert not window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        assert not window.pin_button.isChecked()
+        assert window.isVisible()
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_ALWAYS_ON_TOP, True) is False
+
+        window.pin_button.click()
+
+        assert window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_ALWAYS_ON_TOP, False) is True
+        window.close()
+
+    def test_always_on_top_restored_from_settings(self, qtbot: QtBot):
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_ALWAYS_ON_TOP, False)
+
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        assert not window.is_always_on_top()
+        window.close()
+
+    def test_set_frameless_toggles_flag_and_keeps_window_visible(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+        window.show()
+        assert not window.is_frameless()
+
+        window.frameless_button.click()
+
+        assert window.windowFlags() & Qt.WindowType.FramelessWindowHint
+        assert window.isVisible()
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_FRAMELESS, False) is True
+
+        window.set_frameless(False)
+        assert not window.is_frameless()
+        window.close()
+
+    def test_background_opacity_keeps_text_opaque(self, qtbot: QtBot):
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_THEME, "dark")
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+        window.show()
+
+        window.background_opacity_slider.setValue(40)
+
+        # The whole window is not faded, only the background color
+        assert window.windowOpacity() == 1.0
+        assert window.background_opacity() == 40
+        assert "#66000000" in window.transcript_display.styleSheet()
+        assert "color: #FFFFFF" in window.window_style
+        # A see-through background needs a window without a title bar on Windows
+        assert window.is_frameless()
+        assert window.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        assert window.isVisible()
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_THEME, "light")
+        window.close()
+
+    def test_background_opacity_zero_stays_clickable(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.set_background_opacity(0)
+
+        # Alpha 0 would let clicks fall through to the window behind
+        assert window.effective_background_alpha() == 1
+        window.close()
+
+    def test_background_opaque_with_title_bar(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.set_background_opacity(30)
+        window.set_frameless(False)
+
+        assert window.effective_background_alpha() == 255
+        assert "background-color: #000000;" in window.transcript_display.styleSheet() or "background-color: #FFFFFF;" in window.transcript_display.styleSheet()
+        # The chosen value is kept for the next time overlay mode is on
+        assert window.background_opacity_slider.value() == 30
+        window.set_frameless(True)
+        assert window.effective_background_alpha() == round(30 * 255 / 100)
+        window.close()
+
+    def test_text_opacity_fades_only_text(self, qtbot: QtBot):
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_THEME, "light")
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.text_opacity_slider.setValue(50)
+
+        assert "color: #80000000" in window.window_style
+        assert "background-color: #000000;" in window.transcript_display.styleSheet() or "background-color: #FFFFFF;" in window.transcript_display.styleSheet()
+        assert not window.is_frameless()
+
+        window.set_text_opacity(1)
+        assert window.text_opacity() == PresentationWindow.MIN_TEXT_OPACITY
+        assert window.text_opacity_slider.value() == PresentationWindow.MIN_TEXT_OPACITY
+        window.close()
+
+    def test_opacity_restored_from_settings(self, qtbot: QtBot):
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_BACKGROUND_OPACITY, 25)
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_TEXT_OPACITY, 80)
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_FRAMELESS, True)
+
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        assert window.background_opacity_slider.value() == 25
+        assert window.text_opacity_slider.value() == 80
+        assert window.effective_background_alpha() == round(25 * 255 / 100)
+        window.close()
+
+    def test_max_lines_keeps_newest_lines(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.set_max_lines(2)
+        window.update_transcripts("one\n\ntwo\n\nthree\n\nfour")
+
+        text = window.transcript_display.toPlainText()
+        assert "three" in text and "four" in text
+        assert "one" not in text and "two" not in text
+        # The full transcript is kept, so showing more lines brings them back
+        window.set_max_lines(0)
+        assert "one" in window.transcript_display.toPlainText()
+        window.close()
+
+    def test_max_lines_newest_first(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.set_newest_first(True)
+        window.set_max_lines(1)
+        window.update_transcripts("newest\n\nolder\n\noldest")
+
+        text = window.transcript_display.toPlainText()
+        assert "newest" in text
+        assert "older" not in text
+        window.close()
+
+    def test_max_lines_applies_to_translations(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.set_max_lines(1)
+        window.update_translations("first\nsecond")
+
+        text = window.translation_display.toPlainText()
+        assert "second" in text and "first" not in text
+        window.close()
+
+    def test_max_lines_combo_updates_setting(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        window.max_lines_combo.setCurrentIndex(window.max_lines_combo.findData(4))
+
+        assert window.max_lines() == 4
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_MAX_LINES, 0, int) == 4
+        window.close()
+
+    def test_change_text_size_clamps_and_emits(self, qtbot: QtBot):
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_TEXT_SIZE, 24)
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        with qtbot.waitSignal(window.appearance_changed, timeout=1000):
+            window.larger_text_button.click()
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_TEXT_SIZE, 0, int) == 26
+        assert "26pt" in window.window_style
+
+        window.change_text_size(1000)
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_TEXT_SIZE, 0, int) == PresentationWindow.MAX_TEXT_SIZE
+        window.close()
+
+    def test_theme_combo_updates_setting(self, qtbot: QtBot):
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_THEME, "light")
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        with qtbot.waitSignal(window.appearance_changed, timeout=1000):
+            window.theme_combo.setCurrentIndex(1)
+
+        assert Settings().value(Settings.Key.PRESENTATION_WINDOW_THEME, "") == "dark"
+        Settings().set_value(Settings.Key.PRESENTATION_WINDOW_THEME, "light")
+        window.close()
+
+    def test_record_button_emits_toggle_request(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        with qtbot.waitSignal(window.record_toggle_requested, timeout=1000):
+            window.record_button.click()
+        window.close()
+
+    def test_settings_button_emits_show_controls(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        with qtbot.waitSignal(window.show_controls_requested, timeout=1000):
+            window.show_controls_button.click()
+        window.close()
+
+    def test_set_recording_updates_record_button(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+
+        assert _("Start") in window.record_button.text()
+        window.set_recording(True)
+        assert _("Stop") in window.record_button.text()
+        window.set_recording(False)
+        assert _("Start") in window.record_button.text()
+
+        window.set_record_enabled(False)
+        assert not window.record_button.isEnabled()
+        window.close()
+
+    def test_close_emits_closed_and_saves_geometry(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+        window.show()
+
+        with qtbot.waitSignal(window.closed, timeout=1000):
+            window.close()
+
+        geometry = Settings().settings.value(Settings.Key.PRESENTATION_WINDOW_GEOMETRY.value)
+        assert geometry is not None
+
+    def test_control_bar_pinned_stays_visible(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+        window.show()
+
+        window.set_control_bar_pinned(True)
+        window._hide_control_bar_if_idle()
+        assert window.control_bar.isVisible()
+        window.close()
+
+    def test_edges_detection(self, qtbot: QtBot):
+        window = PresentationWindow()
+        qtbot.add_widget(window)
+        window.show()
+
+        center = window.mapToGlobal(window.rect().center())
+        assert not window._edges_at(center)
+
+        top_left = window.mapToGlobal(window.rect().topLeft())
+        edges = window._edges_at(top_left)
+        assert edges & Qt.Edge.LeftEdge and edges & Qt.Edge.TopEdge
+        assert window._cursor_for_edges(edges) == Qt.CursorShape.SizeFDiagCursor
         window.close()

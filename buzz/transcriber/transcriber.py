@@ -160,6 +160,10 @@ class TranscriptionOptions:
     silence_threshold: float = 0.0025
     line_separator: str = "\n\n"
     transcription_step: float = 3.5
+    # Live subtitles mode
+    meeting_context: str = ""
+    sentence_pause_ms: int = 600
+    show_drafts: bool = True
 
 
 @dataclass()

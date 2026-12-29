@@ -11,7 +11,7 @@ import sounddevice
 from enum import auto
 from typing import Optional, Tuple, Any
 
-from PyQt6.QtCore import QThread, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QThread, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QTextCursor, QCloseEvent, QColor
 from PyQt6.QtWidgets import (
     QWidget,
@@ -45,6 +45,8 @@ from buzz.transcriber.transcriber import (
     Task,
 )
 from buzz.translator import Translator
+from buzz.transcriber import hallucination_filter
+from buzz.translation_settings import migrate_prompt
 from buzz.widgets.audio_devices_combo_box import AudioDevicesComboBox
 from buzz.widgets.audio_meter_widget import AudioMeterWidget
 from buzz.widgets.model_download_progress_dialog import ModelDownloadProgressDialog
@@ -82,9 +84,13 @@ class RecordingTranscriberWidget(QWidget):
         parent: Optional[QWidget] = None,
         flags: Optional[Qt.WindowType] = None,
         custom_sounddevice: Optional[Any] = None,
+        owner_window: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.sounddevice = custom_sounddevice or sounddevice
+        # The main window, minimized when switching to subtitle mode. Not the
+        # Qt parent, so that this window can be minimized on its own.
+        self.owner_window = owner_window
 
         self._init_environment(flags)
         self._init_state()
@@ -160,9 +166,9 @@ class RecordingTranscriberWidget(QWidget):
             llm_model=self.settings.value(
                 key=Settings.Key.RECORDING_TRANSCRIBER_LLM_MODEL, default_value=""
             ),
-            llm_prompt=self.settings.value(
+            llm_prompt=migrate_prompt(self.settings.value(
                 key=Settings.Key.RECORDING_TRANSCRIBER_LLM_PROMPT, default_value=""
-            ),
+            )),
             silence_threshold=self.settings.value(
                 key=Settings.Key.RECORDING_TRANSCRIBER_SILENCE_THRESHOLD,
                 default_value=0.0025,
@@ -174,6 +180,17 @@ class RecordingTranscriberWidget(QWidget):
             transcription_step=self.settings.value(
                 key=Settings.Key.RECORDING_TRANSCRIBER_TRANSCRIPTION_STEP,
                 default_value=3.5,
+            ),
+            meeting_context=self.settings.value(
+                key=Settings.Key.RECORDING_TRANSCRIBER_MEETING_CONTEXT, default_value=""
+            ),
+            sentence_pause_ms=self.settings.value(
+                key=Settings.Key.RECORDING_TRANSCRIBER_SENTENCE_PAUSE_MS,
+                default_value=600,
+                value_type=int,
+            ),
+            show_drafts=self.settings.value(
+                key=Settings.Key.RECORDING_TRANSCRIBER_SHOW_DRAFTS, default_value=True
             ),
         )
 
@@ -212,11 +229,21 @@ class RecordingTranscriberWidget(QWidget):
 
         self.microphone_label = QLabel(_("Microphone:"))
 
+        # Progress and errors from the transcriber, kept out of the transcript
+        self.status_label = QLabel("", self)
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: gray;")
+        self.status_label.hide()
+
+        # Live subtitles: segment id -> korean, english, draft texts, in order
+        self.live_segments: dict[int, dict] = {}
+
     def _build_layout(self) -> None:
         layout = QVBoxLayout(self)
 
         recording_options_layout = QFormLayout()
         recording_options_layout.addRow(self.microphone_label, self.audio_devices_combo_box)
+        recording_options_layout.addRow("", self.status_label)
 
         record_button_layout = QHBoxLayout()
         record_button_layout.setContentsMargins(0, 4, 0, 8)
@@ -260,7 +287,8 @@ class RecordingTranscriberWidget(QWidget):
 
         self.presentation_options_bar = self.create_presentation_options_bar()
         layout.insertWidget(3, self.presentation_options_bar)
-        self.presentation_options_bar.hide()
+        # Keep the subtitle window's Start/Stop button enabled in step with this one
+        self.record_button.installEventFilter(self)
         self.copy_actions_bar = self.create_copy_actions_bar()
         layout.addWidget(self.copy_actions_bar)
         self.copy_actions_bar.hide()
@@ -278,6 +306,13 @@ class RecordingTranscriberWidget(QWidget):
         self.show_presentation_button.setToolTip(_("Show in new window"))
         self.show_presentation_button.clicked.connect(self.on_show_presentation_clicked)
         layout.addWidget(self.show_presentation_button)
+
+        self.subtitle_mode_button = QPushButton(_("Subtitle mode"), bar)
+        self.subtitle_mode_button.setToolTip(
+            _("Show only the live subtitle window and hide the other Buzz windows")
+        )
+        self.subtitle_mode_button.clicked.connect(self.on_subtitle_mode_clicked)
+        layout.addWidget(self.subtitle_mode_button)
 
         layout.addStretch() #Push other controls to the right
 
@@ -402,8 +437,24 @@ class RecordingTranscriberWidget(QWidget):
     def on_show_presentation_clicked(self):
         """Handle click on 'Show in new window' button"""
         if self.presentation_window is None or not self.presentation_window.isVisible():
-            #Create new presentation window
-            self.presentation_window = PresentationWindow(self)
+            if self.presentation_window is not None:
+                self._discard_presentation_window()
+
+            # No parent, so minimizing or hiding this window leaves the
+            # subtitles on screen
+            self.presentation_window = PresentationWindow()
+            self.presentation_window.closed.connect(self.on_presentation_window_closed)
+            self.presentation_window.record_toggle_requested.connect(
+                self.on_presentation_record_toggle_requested
+            )
+            self.presentation_window.show_controls_requested.connect(self.show_controls_window)
+            self.presentation_window.appearance_changed.connect(
+                self.on_presentation_appearance_changed
+            )
+            self.presentation_window.set_newest_first(
+                self.transcriber_mode == RecordingTranscriberMode.APPEND_ABOVE
+            )
+            self._sync_presentation_recording_state()
             self.presentation_window.show()
 
             #Enable fullscreen button
@@ -411,17 +462,87 @@ class RecordingTranscriberWidget(QWidget):
 
             #Sync current content to presentation window
             transcript_text = self.transcription_text_box.toPlainText()
-            if transcript_text:
+            if self.is_live_subtitles and self.live_segments:
+                self.render_live_segments()
+            elif transcript_text:
                 self.presentation_window.update_transcripts(transcript_text)
+            if self.status_label.text():
+                self.presentation_window.set_status(self.status_label.text())
 
-            if self.transcription_options.enable_llm_translation:
+            if self.transcription_options.enable_llm_translation and not self.is_live_subtitles:
                 translation_text = self.translation_text_box.toPlainText()
                 if translation_text:
                     self.presentation_window.update_translations(translation_text)
         else:
             #Window already open, bring to front
+            self.presentation_window.setWindowState(
+                self.presentation_window.windowState() & ~Qt.WindowState.WindowMinimized
+            )
             self.presentation_window.raise_()
             self.presentation_window.activateWindow()
+
+    def on_subtitle_mode_clicked(self):
+        """Show only the subtitle window: hide this one and minimize the main window"""
+        self.on_show_presentation_clicked()
+        self.hide()
+        if self.owner_window is not None and self.owner_window.isVisible():
+            self.owner_window.showMinimized()
+
+    def show_controls_window(self):
+        """Bring this window back, e.g. from the subtitle window"""
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def on_presentation_window_closed(self):
+        self._discard_presentation_window()
+        self.fullscreen_button.setEnabled(False)
+        # Do not leave the recording running in a window that cannot be seen
+        if self.isHidden():
+            self.show_controls_window()
+
+    def _discard_presentation_window(self):
+        window = self.presentation_window
+        self.presentation_window = None
+        if window is None:
+            return
+        try:
+            window.closed.disconnect(self.on_presentation_window_closed)
+        except (TypeError, RuntimeError):
+            pass
+        window.deleteLater()
+
+    def on_presentation_record_toggle_requested(self):
+        if self.record_button.isEnabled():
+            self.on_record_button_clicked()
+
+    def on_presentation_appearance_changed(self):
+        """Reflect text size and theme changes made in the subtitle window"""
+        text_size = self.settings.value(Settings.Key.PRESENTATION_WINDOW_TEXT_SIZE, 24, int)
+        self.text_size_spinbox.blockSignals(True)
+        self.text_size_spinbox.setValue(text_size)
+        self.text_size_spinbox.blockSignals(False)
+
+        theme = self.settings.value(Settings.Key.PRESENTATION_WINDOW_THEME, "light")
+        self.theme_combo.blockSignals(True)
+        self.theme_combo.setCurrentIndex({"light": 0, "dark": 1, "custom": 2}.get(theme, 0))
+        self.theme_combo.blockSignals(False)
+        self.text_color_button.setVisible(theme == "custom")
+        self.bg_color_button.setVisible(theme == "custom")
+
+    def _sync_presentation_recording_state(self):
+        if self.presentation_window is None:
+            return
+        self.presentation_window.set_recording(
+            self.current_status == self.RecordingStatus.RECORDING
+        )
+        self.presentation_window.set_record_enabled(self.record_button.isEnabled())
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.record_button and event.type() == QEvent.Type.EnabledChange:
+            self._sync_presentation_recording_state()
+        return super().eventFilter(watched, event)
 
     def on_text_size_changed(self, value: int):
         """Handle text size change"""
@@ -541,6 +662,10 @@ class RecordingTranscriberWidget(QWidget):
 
     def on_recording_mode_changed(self, mode: RecordingTranscriberMode):
         self.transcriber_mode = mode
+        if self.presentation_window is not None:
+            self.presentation_window.set_newest_first(
+                mode == RecordingTranscriberMode.APPEND_ABOVE
+            )
 
     def on_hide_unconfirmed_changed(self, value: bool):
         self.hide_unconfirmed = value
@@ -621,13 +746,13 @@ class RecordingTranscriberWidget(QWidget):
             self.transcription_options_group_box.setEnabled(False)
             self.audio_devices_combo_box.setEnabled(False)
             self.microphone_label.setEnabled(False)
-            self.presentation_options_bar.show()
             self.copy_actions_bar.hide()
 
         else:  # RecordingStatus.RECORDING
             self.stop_recording()
             self.set_recording_status_stopped()
-            self.presentation_options_bar.hide()
+
+        self._sync_presentation_recording_state()
 
     def start_recording(self):
         self.record_button.setDisabled(True)
@@ -647,6 +772,8 @@ class RecordingTranscriberWidget(QWidget):
 
         self.transcription_text_box.clear()
         self.translation_text_box.clear()
+        self.live_segments = {}
+        self.set_status("")
 
         if self.export_enabled:
             self.setup_for_export()
@@ -692,6 +819,9 @@ class RecordingTranscriberWidget(QWidget):
         )
 
         self.transcriber.transcription.connect(self.on_next_transcription)
+        self.transcriber.segment_draft.connect(self.on_segment_draft)
+        self.transcriber.segment_final.connect(self.on_segment_final)
+        self.transcriber.status.connect(self.set_status)
         self.transcriber.amplitude_changed.connect(
             self.on_recording_amplitude_changed, Qt.ConnectionType.QueuedConnection
         )
@@ -740,6 +870,7 @@ class RecordingTranscriberWidget(QWidget):
             )
 
             self.translator.translation.connect(self.on_next_translation)
+            self.translator.segment_translation.connect(self.on_segment_translation)
 
             self.translation_thread.start()
 
@@ -768,8 +899,8 @@ class RecordingTranscriberWidget(QWidget):
         self.transcription_options_group_box.setEnabled(True)
         self.audio_devices_combo_box.setEnabled(True)
         self.microphone_label.setEnabled(True)
-        self.presentation_options_bar.hide()
         self.copy_actions_bar.show() #added this here
+        self._sync_presentation_recording_state()
 
     def on_download_model_error(self, error: str):
         self.reset_model_download()
@@ -785,12 +916,124 @@ class RecordingTranscriberWidget(QWidget):
 
     @staticmethod
     def filter_text(text: str):
-        text = text.strip()
+        # Drops text Whisper invents from silence, such as "Thank you for watching"
+        return hallucination_filter.clean(text)
 
-        if not REAL_CHARS_REGEX.search(text):
-            return ""
+    # ------------------------------------------------------ live subtitles
 
-        return text
+    @property
+    def is_live_subtitles(self) -> bool:
+        return self.transcriber_mode == RecordingTranscriberMode.LIVE_SUBTITLES
+
+    def set_status(self, text: str):
+        self.status_label.setText(text)
+        self.status_label.setVisible(bool(text))
+        if self.presentation_window is not None:
+            self.presentation_window.set_status(text)
+
+    def _live_segment(self, segment_id: int) -> dict:
+        if segment_id not in self.live_segments:
+            self.live_segments[segment_id] = {
+                "korean": "",
+                "english": "",
+                "draft_korean": "",
+                "draft_english": "",
+                "final": False,
+                "translated": False,
+            }
+        return self.live_segments[segment_id]
+
+    def on_segment_draft(self, segment_id: int, text: str):
+        segment = self._live_segment(segment_id)
+        if segment["final"]:
+            return
+        segment["draft_korean"] = text
+        if self.translator is not None and self.transcription_options.show_drafts:
+            self.translator.enqueue_segment(segment_id, text, is_draft=True)
+        self.render_live_segments()
+
+    def on_segment_final(self, segment_id: int, text: str):
+        if not text:
+            # The sentence turned out to be noise: remove its draft
+            self.live_segments.pop(segment_id, None)
+            self.render_live_segments()
+            return
+
+        segment = self._live_segment(segment_id)
+        segment["korean"] = text
+        segment["final"] = True
+        segment["draft_korean"] = ""
+        if self.translator is not None:
+            self.translator.enqueue_segment(segment_id, text, is_draft=False)
+        else:
+            segment["translated"] = True
+
+        if self.export_enabled and self.transcript_export_file:
+            self._export_live_line(self.transcript_export_file, text)
+        self.render_live_segments()
+
+    def on_segment_translation(self, segment_id: int, text: str, is_draft: bool):
+        segment = self.live_segments.get(segment_id)
+        if segment is None:
+            return
+        if is_draft:
+            if not segment["translated"]:
+                segment["draft_english"] = text
+        else:
+            segment["english"] = text
+            segment["draft_english"] = ""
+            segment["translated"] = True
+            if text and self.export_enabled and self.translation_export_file:
+                self._export_live_line(self.translation_export_file, text)
+        self.render_live_segments()
+
+    def _export_live_line(self, export_file: str, text: str):
+        if self.export_file_type == "csv":
+            self.write_csv_export(export_file, text, self.export_max_entries)
+        else:
+            self.write_txt_export(
+                export_file, text, "a", self.export_max_entries, self.transcription_options.line_separator
+            )
+
+    def live_lines(self, translated: bool) -> list[tuple[str, bool]]:
+        """(text, is_draft) for each sentence, in the order spoken"""
+        lines = []
+        for segment in self.live_segments.values():
+            if translated:
+                if segment["english"]:
+                    lines.append((segment["english"], False))
+                elif segment["draft_english"]:
+                    lines.append((segment["draft_english"], True))
+                elif segment["final"] and segment["translated"]:
+                    # Translation failed: the original beats nothing
+                    lines.append((segment["korean"], True))
+            else:
+                if segment["final"]:
+                    lines.append((segment["korean"], False))
+                elif segment["draft_korean"]:
+                    lines.append((segment["draft_korean"], True))
+        return lines
+
+    @staticmethod
+    def _render_lines(text_box: TextDisplayBox, lines: list[tuple[str, bool]]):
+        text_box.clear()
+        for text, is_draft in lines:
+            if is_draft:
+                escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                text_box.appendHtml(f'<span style="color: gray;"><i>{escaped}</i></span>')
+            else:
+                text_box.appendPlainText(text)
+        text_box.moveCursor(QTextCursor.MoveOperation.End)
+
+    def render_live_segments(self):
+        translating = self.transcription_options.enable_llm_translation
+        self._render_lines(self.transcription_text_box, self.live_lines(translated=False))
+        if translating:
+            self._render_lines(self.translation_text_box, self.live_lines(translated=True))
+
+        if self.presentation_window is not None and self.presentation_window.isVisible():
+            # English only when translating; the original is in this window
+            self.presentation_window.update_lines(self.live_lines(translated=translating))
 
     @staticmethod
     def write_to_export_file(file_path: str, content: str, mode: str = "a", retries: int = 5, delay: float = 0.2):
@@ -1255,8 +1498,9 @@ class RecordingTranscriberWidget(QWidget):
     def _do_close(self):
         #Close presentation window if open
         if self.presentation_window:
-            self.presentation_window.close()
-            self.presentation_window = None
+            window = self.presentation_window
+            self._discard_presentation_window()
+            window.close()
 
         if self.recording_amplitude_listener is not None:
             self.recording_amplitude_listener.stop_recording()
@@ -1307,4 +1551,16 @@ class RecordingTranscriberWidget(QWidget):
         self.settings.set_value(
             Settings.Key.RECORDING_TRANSCRIBER_TRANSCRIPTION_STEP,
             self.transcription_options.transcription_step,
+        )
+        self.settings.set_value(
+            Settings.Key.RECORDING_TRANSCRIBER_MEETING_CONTEXT,
+            self.transcription_options.meeting_context,
+        )
+        self.settings.set_value(
+            Settings.Key.RECORDING_TRANSCRIBER_SENTENCE_PAUSE_MS,
+            self.transcription_options.sentence_pause_ms,
+        )
+        self.settings.set_value(
+            Settings.Key.RECORDING_TRANSCRIBER_SHOW_DRAFTS,
+            self.transcription_options.show_drafts,
         )

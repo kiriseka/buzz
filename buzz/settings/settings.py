@@ -35,11 +35,23 @@ class Settings:
         RECORDING_TRANSCRIBER_EXPORT_MAX_ENTRIES = "recording-transcriber/export-max-entries"
         RECORDING_TRANSCRIBER_EXPORT_FILE_NAME = "recording-transcriber/export-file-name"
         RECORDING_TRANSCRIBER_HIDE_UNCONFIRMED = "recording-transcriber/hide-unconfirmed"
+        RECORDING_TRANSCRIBER_MEETING_CONTEXT = "recording-transcriber/meeting-context"
+        RECORDING_TRANSCRIBER_SENTENCE_PAUSE_MS = "recording-transcriber/sentence-pause-ms"
+        RECORDING_TRANSCRIBER_SHOW_DRAFTS = "recording-transcriber/show-drafts"
+
+        TRANSLATION_SERVICE = "translation/service"
+        TRANSLATION_BASE_URL = "translation/base-url"
 
         PRESENTATION_WINDOW_TEXT_COLOR = "presentation-window/text-color"
         PRESENTATION_WINDOW_BACKGROUND_COLOR = "presentation-window/background-color"
         PRESENTATION_WINDOW_TEXT_SIZE = "presentation-window/text-size"
         PRESENTATION_WINDOW_THEME = "presentation-window/theme"
+        PRESENTATION_WINDOW_ALWAYS_ON_TOP = "presentation-window/always-on-top"
+        PRESENTATION_WINDOW_MAX_LINES = "presentation-window/max-lines"
+        PRESENTATION_WINDOW_BACKGROUND_OPACITY = "presentation-window/background-opacity"
+        PRESENTATION_WINDOW_TEXT_OPACITY = "presentation-window/text-opacity"
+        PRESENTATION_WINDOW_FRAMELESS = "presentation-window/frameless"
+        PRESENTATION_WINDOW_GEOMETRY = "presentation-window/geometry"
 
         FILE_TRANSCRIBER_TASK = "file-transcriber/task"
         FILE_TRANSCRIBER_MODEL = "file-transcriber/model"

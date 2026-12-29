@@ -9,6 +9,7 @@ import time
 import tempfile
 import threading
 import subprocess
+from collections import deque
 from typing import Optional
 from platformdirs import user_cache_dir
 
@@ -33,10 +34,41 @@ from buzz.model_loader import ModelType, map_language_to_mms
 from buzz.settings.settings import Settings
 from buzz.transcriber.transcriber import TranscriptionOptions, Task, DEFAULT_WHISPER_TEMPERATURE
 from buzz.settings.recording_transcriber_mode import RecordingTranscriberMode
+from buzz.transcriber import hallucination_filter
+from buzz.transcriber.live_segmenter import LiveSegmenter, SegmentEvent, SAMPLE_RATE as LIVE_SAMPLE_RATE
+
+# Live subtitles: audio waiting to be segmented before the oldest is skipped
+LIVE_MAX_BACKLOG_SECONDS = 120
+# Drafts are skipped while finished sentences wait, or when one transcription
+# takes longer than this, so previews never delay the accurate text
+LIVE_MAX_DRAFT_INFERENCE_SECONDS = 2.0
+# Characters of the previous sentence and of the meeting context given to
+# Whisper as its prompt. Whisper reads at most 224 prompt tokens.
+LIVE_PROMPT_PREVIOUS_CHARS = 100
+LIVE_PROMPT_CONTEXT_CHARS = 120
+LIVE_BEAM_SIZE = 5
+WHISPER_SERVER_START_TIMEOUT_SECONDS = 180
+# A long sentence on a busy GPU can take a while, more so the first one
+WHISPER_SERVER_REQUEST_TIMEOUT_SECONDS = 90.0
+
+
+def build_live_prompt(meeting_context: str, initial_prompt: str, previous_sentence: str) -> str:
+    """Prompt Whisper with the meeting's names and terms and the last sentence"""
+    context = " ".join(part.strip() for part in (initial_prompt, meeting_context) if part and part.strip())
+    context = " ".join(context.split())[:LIVE_PROMPT_CONTEXT_CHARS]
+    previous = " ".join(previous_sentence.split())[-LIVE_PROMPT_PREVIOUS_CHARS:]
+    return " ".join(part for part in (context, previous) if part)
 
 
 class RecordingTranscriber(QObject):
     transcription = pyqtSignal(str)
+    # Live subtitles mode: a preview of the sentence being spoken, then the
+    # sentence once the speaker pauses, with the same segment id
+    segment_draft = pyqtSignal(int, str)
+    segment_final = pyqtSignal(int, str)
+    # Progress and error messages, kept apart from the transcript so they are
+    # not shown as speech or sent for translation
+    status = pyqtSignal(str)
     finished = pyqtSignal()
     error = pyqtSignal(str)
     amplitude_changed = pyqtSignal(float)
@@ -68,8 +100,16 @@ class RecordingTranscriber(QObject):
         if self.transcriber_mode == RecordingTranscriberMode.APPEND_AND_CORRECT:
             self.n_batch_samples = int(transcription_options.transcription_step * self.sample_rate)
             self.keep_sample_seconds = 1.5
-        # pause queueing if more than 3 batches behind
+        # When more than 3 batches behind, skip the oldest audio to catch up
         self.max_queue_size = 3 * self.n_batch_samples
+        self.is_live_subtitles = self.transcriber_mode == RecordingTranscriberMode.LIVE_SUBTITLES
+        # Live subtitles keep every sentence: the segmenter takes the audio
+        # off the queue as it arrives, so this only bounds a stalled loop
+        if self.is_live_subtitles:
+            self.max_queue_size = int(LIVE_MAX_BACKLOG_SECONDS * self.sample_rate)
+        self._skipped_audio_logged = False
+        # Seconds the last transcription took, to decide whether drafts fit in
+        self.last_inference_seconds = 0.0
         self.queue = np.ndarray([], dtype=np.float32)
         self.mutex = threading.Lock()
         self.sounddevice = sounddevice
@@ -79,6 +119,7 @@ class RecordingTranscriber(QObject):
         )
         self.process = None
         self._stderr_lines: list[bytes] = []
+        self._server_listening = threading.Event()
         self.use_cuda = False
         self._whisper_server_port: int = 3003
 
@@ -109,7 +150,10 @@ class RecordingTranscriber(QObject):
                 callback=self.stream_callback,
             )
             with stream, registered_stream(stream):
-                while self.is_running:
+                if self.is_live_subtitles:
+                    if not self._live_subtitles_loop(model):
+                        return
+                while self.is_running and not self.is_live_subtitles:
                     if self.queue.size >= self.n_batch_samples:
                         self.mutex.acquire()
                         cut = self.find_silence_cut_point(
@@ -117,7 +161,9 @@ class RecordingTranscriber(QObject):
                         )
                         samples = self.queue[:cut]
                         if self.transcriber_mode == RecordingTranscriberMode.APPEND_AND_CORRECT:
-                            self.queue = self.queue[cut - keep_samples:]
+                            # A step shorter than the kept overlap would otherwise
+                            # slice from the end and lose the audio in between
+                            self.queue = self.queue[max(0, cut - keep_samples):]
                         else:
                             self.queue = self.queue[cut:]
                         self.mutex.release()
@@ -164,6 +210,99 @@ class RecordingTranscriber(QObject):
             return
 
         self._cleanup_model(model)
+
+    @property
+    def effective_task(self) -> Task:
+        # With AI translation, live subtitles translate the Korean (or other)
+        # text with context, which beats Whisper's own translation
+        if self.is_live_subtitles and self.transcription_options.enable_llm_translation:
+            return Task.TRANSCRIBE
+        return self.transcription_options.task
+
+    def _live_subtitles_loop(self, model) -> bool:
+        """Transcribe whole sentences found by voice activity detection.
+
+        Returns False if transcription failed and recording has to stop.
+        """
+        options = self.transcription_options
+        segmenter = LiveSegmenter(
+            input_sample_rate=self.sample_rate,
+            pause_ms=options.sentence_pause_ms,
+        )
+        finals: deque = deque()
+        latest_draft: Optional[SegmentEvent] = None
+        previous_sentence = ""
+
+        while self.is_running:
+            with self.mutex:
+                samples = self.queue
+                self.queue = np.zeros(0, dtype=np.float32)
+
+            if samples.size:
+                for event in segmenter.feed(samples):
+                    if event.is_final:
+                        finals.append(event)
+                        if latest_draft is not None and latest_draft.segment_id == event.segment_id:
+                            latest_draft = None
+                    else:
+                        latest_draft = event
+
+                waiting_seconds = segmenter.buffered_seconds + sum(
+                    e.audio.size for e in finals
+                ) / LIVE_SAMPLE_RATE
+                self.queue_size_changed.emit(int(waiting_seconds * self.sample_rate))
+                self.average_amplitude_changed.emit(self.amplitude(samples))
+
+            # Finished sentences first, in order: they are what gets translated
+            if finals:
+                event = finals.popleft()
+                text = self._transcribe_live(event, model, previous_sentence)
+                if text is None:
+                    return False
+                if text:
+                    previous_sentence = text
+                    self.segment_final.emit(event.segment_id, text)
+                else:
+                    # Let the display drop the draft of a sentence that was noise
+                    self.segment_final.emit(event.segment_id, "")
+                continue
+
+            if (
+                latest_draft is not None
+                and options.show_drafts
+                and self.last_inference_seconds <= LIVE_MAX_DRAFT_INFERENCE_SECONDS
+            ):
+                event, latest_draft = latest_draft, None
+                text = self._transcribe_live(event, model, previous_sentence)
+                if text is None:
+                    return False
+                if text:
+                    self.segment_draft.emit(event.segment_id, text)
+                continue
+
+            time.sleep(0.05)
+
+        return True
+
+    def _transcribe_live(self, event: SegmentEvent, model, previous_sentence: str) -> Optional[str]:
+        prompt = build_live_prompt(
+            self.transcription_options.meeting_context,
+            self.transcription_options.initial_prompt,
+            previous_sentence,
+        )
+        started = time.monotonic()
+        result = self._transcribe(event.audio, model, prompt, sample_rate=LIVE_SAMPLE_RATE)
+        self.last_inference_seconds = time.monotonic() - started
+        if result is None:
+            return None
+
+        text = result.get("text", "") or ""
+        logging.debug(
+            "Live %s %s took %.2f s: %s",
+            event.kind, event.segment_id, self.last_inference_seconds, text,
+        )
+        # The audio is known to hold speech, so a lone "네" is real
+        return hallucination_filter.clean(text, allow_short_acknowledgements=True)
 
     def _load_model(self):
         model_path = self.model_path
@@ -249,7 +388,7 @@ class RecordingTranscriber(QObject):
 
         return TransformersTranscriber(model_path)
 
-    def _transcribe(self, samples, model, initial_prompt):
+    def _transcribe(self, samples, model, initial_prompt, sample_rate: Optional[int] = None):
         model_type = self.transcription_options.model.model_type
 
         if model_type == ModelType.WHISPER:
@@ -265,7 +404,14 @@ class RecordingTranscriber(QObject):
             self.error.emit(_("A connection error occurred"))
             return None
 
-        return self._transcribe_via_api(samples, initial_prompt)
+        return self._transcribe_via_api(samples, initial_prompt, sample_rate)
+
+    def _prompt(self, rolling_prompt: str) -> str:
+        # Live subtitles build a prompt from the meeting context and the last
+        # sentence. The other modes keep using the Initial Prompt setting.
+        if self.is_live_subtitles:
+            return rolling_prompt
+        return self.transcription_options.initial_prompt
 
     def _transcribe_whisper(self, samples, model, initial_prompt):
         import whisper
@@ -274,7 +420,7 @@ class RecordingTranscriber(QObject):
         return model.transcribe(
             audio=samples,
             language=self.transcription_options.language,
-            task=self.transcription_options.task.value,
+            task=self.effective_task.value,
             initial_prompt=initial_prompt,
             temperature=DEFAULT_WHISPER_TEMPERATURE,
             no_speech_threshold=0.4,
@@ -290,11 +436,11 @@ class RecordingTranscriber(QObject):
             language=self.transcription_options.language
             if self.transcription_options.language != ""
             else None,
-            task=self.transcription_options.task.value,
+            task=self.effective_task.value,
             # Prevent crash on Windows
             # https://github.com/SYSTRAN/faster-whisper/issues/71#issuecomment-1526263764
             temperature=0 if platform.system() == "Windows" else DEFAULT_WHISPER_TEMPERATURE,
-            initial_prompt=self.transcription_options.initial_prompt,
+            initial_prompt=self._prompt(initial_prompt),
             word_timestamps=False,
             without_timestamps=True,
             no_speech_threshold=0.4,
@@ -316,7 +462,7 @@ class RecordingTranscriber(QObject):
                 if self.transcription_options.language is not None
                 else "en"
             )
-            effective_task = self.transcription_options.task.value
+            effective_task = self.effective_task.value
 
         return model.transcribe(
             audio=samples,
@@ -324,7 +470,7 @@ class RecordingTranscriber(QObject):
             task=effective_task,
         )
 
-    def _transcribe_via_api(self, samples, initial_prompt):
+    def _transcribe_via_api(self, samples, initial_prompt, sample_rate: Optional[int] = None):
         pcm_data = (samples * 32767).astype(np.int16).tobytes()
 
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
@@ -333,7 +479,7 @@ class RecordingTranscriber(QObject):
         with wave.open(temp_filename, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(self.sample_rate)
+            wf.setframerate(sample_rate or self.sample_rate)
             wf.writeframes(pcm_data)
 
         with open(temp_filename, "rb") as temp_file:
@@ -341,7 +487,7 @@ class RecordingTranscriber(QObject):
                 "model": self.whisper_api_model,
                 "file": temp_file,
                 "response_format": "json",
-                "prompt": self.transcription_options.initial_prompt,
+                "prompt": self._prompt(initial_prompt),
             }
 
             try:
@@ -350,7 +496,7 @@ class RecordingTranscriber(QObject):
                 )
 
                 use_transcriptions_endpoint = (
-                    self.transcription_options.task == Task.TRANSCRIBE
+                    self.effective_task == Task.TRANSCRIBE
                     or is_local_whisper_cpp_server
                 )
 
@@ -374,10 +520,12 @@ class RecordingTranscriber(QObject):
                     result = {"text": transcript.text}
 
             except Exception as e:
+                # Reported as status, not text, so it is not shown as speech
+                # or sent for translation
                 if self.is_running:
-                    result = {"text": f"Error: {str(e)}"}
-                else:
-                    result = {"text": ""}
+                    logging.warning("Transcription request failed: %s", e)
+                    self.status.emit(_("Transcription error:") + f" {e}")
+                result = {"text": ""}
 
         os.unlink(temp_filename)
         return result
@@ -409,15 +557,21 @@ class RecordingTranscriber(QObject):
             return sample_rate
 
     def stream_callback(self, in_data: np.ndarray, frame_count, time_info, status):
-        # Try to enqueue the next block. If the queue is already full, drop the block.
+        # Enqueue the next block, keeping at most max_queue_size samples
         chunk: np.ndarray = in_data.ravel()
 
         amplitude = self.amplitude(chunk)
         self.amplitude_changed.emit(amplitude)
 
         with self.mutex:
-            if self.queue.size < self.max_queue_size:
-                self.queue = np.append(self.queue, chunk)
+            self.queue = np.append(self.queue, chunk)
+            if self.queue.size > self.max_queue_size:
+                # Transcription fell behind: skip the oldest audio, so the
+                # subtitles catch up with what is being said now
+                if not self._skipped_audio_logged:
+                    logging.warning("Transcription is falling behind, skipping old audio")
+                    self._skipped_audio_logged = True
+                self.queue = self.queue[-self.max_queue_size:]
 
     @staticmethod
     def find_silence_cut_point(samples: np.ndarray, sample_rate: int,
@@ -459,6 +613,8 @@ class RecordingTranscriber(QObject):
         if self.process and self.process.stderr:
             for line in self.process.stderr:
                 self._stderr_lines.append(line)
+                if b"listening at" in line:
+                    self._server_listening.set()
 
     def stop_recording(self):
         self.is_running = False
@@ -476,10 +632,10 @@ class RecordingTranscriber(QObject):
         logging.getLogger("httpcore").setLevel(logging.WARNING)
         logging.getLogger("openai").setLevel(logging.WARNING)
 
-        self.transcription.emit(_("Starting Whisper.cpp..."))
+        self.status.emit(_("Starting Whisper.cpp..."))
 
         if platform.system() == "Darwin" and platform.machine() == "arm64":
-            self.transcription.emit(_("First time use of a model may take up to several minutest to load."))
+            self.status.emit(_("First time use of a model may take up to several minutest to load."))
 
         self.process = None
 
@@ -509,8 +665,16 @@ class RecordingTranscriber(QObject):
             "--suppress-nst"
         ]
 
-        if self.transcription_options.task == Task.TRANSLATE:
+        if self.effective_task == Task.TRANSLATE:
             cmd.append("--translate")
+
+        if self.is_live_subtitles:
+            # Whole sentences arrive one at a time, so there is time for
+            # beam search, which is more accurate than greedy decoding
+            cmd.extend(["--beam-size", str(LIVE_BEAM_SIZE)])
+
+        if os.getenv("BUZZ_FORCE_CPU", "false") != "false":
+            cmd.append("--no-gpu")
 
         if self.transcription_options.language is not None:
             cmd.extend(["--language", self.transcription_options.language])
@@ -549,17 +713,16 @@ class RecordingTranscriber(QObject):
         # Drain stderr in a background thread to prevent pipe buffer from filling
         # up and blocking the subprocess (especially on Windows with compiled exe).
         self._stderr_lines = []
+        self._server_listening = threading.Event()
         stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         stderr_thread.start()
 
-        # Wait for server to start and load model, checking periodically
-        for i in range(100):  # 10 seconds total, in 0.1s increments
-            if not self.is_running or self.process.poll() is not None:
-                break
-            time.sleep(0.1)
+        # The server only accepts requests once the model is loaded, which
+        # can take a while for large models, so wait until it answers
+        self._wait_for_whisper_server([stderr_thread])
 
         if self.process is not None and self.process.poll() is None:
-            self.transcription.emit(_("Starting transcription..."))
+            self.status.emit(_("Starting transcription..."))
             logging.debug(f"Whisper server started successfully.")
             logging.debug(f"Model: {self.model_path}")
         else:
@@ -567,7 +730,7 @@ class RecordingTranscriber(QObject):
             stderr_output = b"".join(self._stderr_lines).decode(errors="replace")
             logging.error(f"Whisper server failed to start. Error: {stderr_output}")
 
-            self.transcription.emit(_("Whisper server failed to start. Check logs for details."))
+            self.status.emit(_("Whisper server failed to start. Check logs for details."))
 
             if "ErrorOutOfDeviceMemory" in stderr_output:
                 message = _(
@@ -576,7 +739,7 @@ class RecordingTranscriber(QObject):
                     "To force CPU mode use BUZZ_FORCE_CPU=TRUE environment variable."
                 )
                 logging.error(message)
-                self.transcription.emit(message)
+                self.status.emit(message)
 
             return
 
@@ -585,9 +748,57 @@ class RecordingTranscriber(QObject):
         self.openai_client = OpenAI(
             api_key="not-used",
             base_url=f"http://127.0.0.1:{self._whisper_server_port}",
-            timeout=30.0,
+            timeout=WHISPER_SERVER_REQUEST_TIMEOUT_SECONDS,
             max_retries=0
         )
+
+        if self.is_live_subtitles:
+            self._warm_up_whisper_server()
+
+    def _warm_up_whisper_server(self):
+        """Run one short request before recording.
+
+        The first request on a GPU compiles its shaders, which took about
+        15 s for large-v3 on an RTX 3070. Without this, the first sentence of
+        the meeting would wait for it.
+        """
+        self.status.emit(_("Preparing the model..."))
+        started = time.monotonic()
+        try:
+            self._transcribe_via_api(np.zeros(LIVE_SAMPLE_RATE, dtype=np.float32), "", LIVE_SAMPLE_RATE)
+        except Exception as e:
+            logging.warning("Whisper server warm-up failed: %s", e)
+        logging.debug("Whisper server warm-up took %.1f s", time.monotonic() - started)
+        self.status.emit(_("Listening..."))
+
+    def _wait_for_whisper_server(
+        self,
+        output_threads: Optional[list] = None,
+        timeout: float = WHISPER_SERVER_START_TIMEOUT_SECONDS,
+    ):
+        """Wait until the server has loaded the model and accepts connections.
+
+        Its "listening" message goes to stdout, which a pipe buffers until
+        exit, so the port is probed. On Windows a refused local connection
+        waits for the connect timeout, hence the short one.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.is_running or self.process.poll() is not None:
+                return
+            if self._server_listening.is_set():
+                return
+            try:
+                with socket.create_connection(("127.0.0.1", self._whisper_server_port), timeout=0.3):
+                    return
+            except OSError:
+                pass
+            if output_threads and not any(thread.is_alive() for thread in output_threads):
+                # A running server keeps its error output open: this one is
+                # exiting, or is not a real process
+                return
+            time.sleep(0.2)
+        logging.warning("Whisper server was not ready within %s s", timeout)
 
     def __del__(self):
         if self.process and self.process.poll() is None:

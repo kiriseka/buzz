@@ -2,6 +2,7 @@ from typing import Optional
 
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QKeySequence
+from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget
 
 from buzz.action import Action
@@ -32,6 +33,7 @@ class MainWindowToolbar(ToolBar):
         super().__init__(parent)
 
         self.shortcuts = shortcuts
+        self._recording_windows = set()
 
         self.record_action = Action(Icon(RECORD_ICON_PATH, self), _("Record"), self)
         self.record_action.triggered.connect(self.on_record_action_triggered)
@@ -115,13 +117,29 @@ class MainWindowToolbar(ToolBar):
         # transformers, which would otherwise add seconds to app startup.
         from buzz.widgets.recording_transcriber_widget import RecordingTranscriberWidget
 
+        # Created without a parent so it is not minimized together with the
+        # main window, see close_recording_windows for the cleanup on quit
         recording_transcriber_window = RecordingTranscriberWidget(
-            self, flags=Qt.WindowType.Window
+            None, flags=Qt.WindowType.Window, owner_window=self.window()
         )
         # Otherwise every closed window stays alive until the app exits, and
         # tearing it down then crashes in PyQt's exit cleanup
         recording_transcriber_window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._recording_windows.add(recording_transcriber_window)
+        recording_transcriber_window.destroyed.connect(self._on_recording_window_destroyed)
         recording_transcriber_window.show()
+
+    def _on_recording_window_destroyed(self, window):
+        # destroyed passes the QObject, which may be a different Python
+        # wrapper, so drop windows whose C++ object is gone
+        self._recording_windows = {
+            w for w in self._recording_windows if not sip.isdeleted(w) and w is not window
+        }
+
+    def close_recording_windows(self):
+        for window in list(self._recording_windows):
+            if not sip.isdeleted(window):
+                window.close()
 
     def set_stop_transcription_action_enabled(self, enabled: bool):
         self.stop_transcription_action.setEnabled(enabled)

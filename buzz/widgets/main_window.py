@@ -633,6 +633,10 @@ class MainWindow(QMainWindow):
         self.save_geometry()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        # Live Recording windows have no parent, so they do not close with
+        # this window on their own. One that is still recording closes itself
+        # once its transcription threads finish.
+        self.toolbar.close_recording_windows()
         self.system_tray.shutdown()
         self.save_geometry()
         self.settings.settings.sync()

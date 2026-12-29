@@ -118,6 +118,7 @@ class TestRecordingTranscriber:
                 transcriptions.append(text)
 
             transcriber.transcription.connect(on_transcription)
+            transcriber.status.connect(on_transcription)
 
             thread.start()
             try:
@@ -535,7 +536,8 @@ class TestStartLocalWhisperServer:
             )
 
             transcriptions = []
-            transcriber.transcription.connect(lambda text: transcriptions.append(text))
+            # Progress and errors are reported as status, apart from the transcript
+            transcriber.status.connect(lambda text: transcriptions.append(text))
 
             try:
                 transcriber.is_running = True

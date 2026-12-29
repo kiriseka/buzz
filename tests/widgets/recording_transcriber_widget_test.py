@@ -295,7 +295,8 @@ class TestRecordingTranscriberWidgetPresentation:
             qtbot.add_widget(widget)
 
             assert widget.presentation_options_bar is not None
-            assert not widget.presentation_options_bar.isVisible()
+            # Available before recording starts, so subtitles can be opened first
+            assert not widget.presentation_options_bar.isHidden()
 
             time.sleep(0.5)
             widget.close()
@@ -779,8 +780,8 @@ class TestRecordingTranscriberWidgetPresentation:
             widget.device_sample_rate = 16_000
             qtbot.add_widget(widget)
 
-            # Initially hidden
-            assert widget.presentation_options_bar.isHidden()
+            # Shown before recording starts too
+            assert not widget.presentation_options_bar.isHidden()
 
             # Simulate clicking record by directly calling the handler
             # This avoids starting actual recording threads
@@ -975,13 +976,12 @@ class TestOnRecordButtonClickedStop:
                 mock_stop.assert_called_once()
 
     @pytest.mark.timeout(60)
-    def test_stop_path_hides_presentation_bar(self, qtbot):
+    def test_stop_path_keeps_presentation_bar(self, qtbot):
         with _widget_ctx(qtbot) as widget:
-            widget.presentation_options_bar.show()
             widget.current_status = widget.RecordingStatus.RECORDING
             with patch.object(widget, "stop_recording"):
                 widget.on_record_button_clicked()
-            assert widget.presentation_options_bar.isHidden()
+            assert not widget.presentation_options_bar.isHidden()
 
 
 
@@ -1723,3 +1723,102 @@ class TestCopyButtonReset:
 
             # qtbot fails the test if the timer fires on the deleted button
             qtbot.wait(2500)
+
+
+class TestSubtitleMode:
+    @pytest.mark.timeout(60)
+    def test_presentation_window_has_no_parent(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.on_show_presentation_clicked()
+            assert widget.presentation_window.parent() is None
+
+    @pytest.mark.timeout(60)
+    def test_subtitle_mode_hides_recording_window_and_minimizes_owner(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            owner = MagicMock()
+            owner.isVisible.return_value = True
+            widget.owner_window = owner
+            widget.show()
+
+            widget.subtitle_mode_button.click()
+
+            assert widget.isHidden()
+            assert widget.presentation_window is not None
+            assert widget.presentation_window.isVisible()
+            owner.showMinimized.assert_called_once()
+
+    @pytest.mark.timeout(60)
+    def test_closing_subtitle_window_shows_recording_window(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.show()
+            widget.on_subtitle_mode_clicked()
+            assert widget.isHidden()
+
+            widget.presentation_window.close()
+
+            assert widget.isVisible()
+            assert widget.presentation_window is None
+            assert not widget.fullscreen_button.isEnabled()
+
+    @pytest.mark.timeout(60)
+    def test_show_controls_request_shows_recording_window(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.show()
+            widget.on_subtitle_mode_clicked()
+
+            widget.presentation_window.show_controls_button.click()
+
+            assert widget.isVisible()
+            assert widget.presentation_window.isVisible()
+
+    @pytest.mark.timeout(60)
+    def test_record_toggle_from_subtitle_window(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.on_show_presentation_clicked()
+            with patch.object(widget, "on_record_button_clicked") as mock_clicked:
+                widget.presentation_window.record_button.click()
+                mock_clicked.assert_called_once()
+
+    @pytest.mark.timeout(60)
+    def test_record_toggle_ignored_while_record_button_disabled(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.on_show_presentation_clicked()
+            widget.record_button.setEnabled(False)
+            assert not widget.presentation_window.record_button.isEnabled()
+            with patch.object(widget, "on_record_button_clicked") as mock_clicked:
+                widget.on_presentation_record_toggle_requested()
+                mock_clicked.assert_not_called()
+            widget.record_button.setEnabled(True)
+            assert widget.presentation_window.record_button.isEnabled()
+
+    @pytest.mark.timeout(60)
+    def test_recording_state_synced_to_subtitle_window(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.on_show_presentation_clicked()
+            widget.current_status = widget.RecordingStatus.RECORDING
+            with patch.object(widget, "stop_recording"):
+                widget.on_record_button_clicked()
+            assert not widget.presentation_window._is_recording
+
+            widget.current_status = widget.RecordingStatus.RECORDING
+            widget._sync_presentation_recording_state()
+            assert widget.presentation_window._is_recording
+
+    @pytest.mark.timeout(60)
+    def test_append_above_mode_shows_newest_first(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            widget.on_show_presentation_clicked()
+            widget.on_recording_mode_changed(RecordingTranscriberMode.APPEND_ABOVE)
+            assert widget.presentation_window._newest_first
+            widget.on_recording_mode_changed(RecordingTranscriberMode.APPEND_BELOW)
+            assert not widget.presentation_window._newest_first
+
+    @pytest.mark.timeout(60)
+    def test_appearance_change_syncs_controls(self, qtbot):
+        with _widget_ctx(qtbot) as widget:
+            Settings().set_value(Settings.Key.PRESENTATION_WINDOW_TEXT_SIZE, 24)
+            widget.on_show_presentation_clicked()
+
+            widget.presentation_window.larger_text_button.click()
+
+            assert widget.text_size_spinbox.value() == 26
